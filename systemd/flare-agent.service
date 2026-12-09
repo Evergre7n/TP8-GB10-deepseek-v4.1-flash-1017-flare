@@ -1,0 +1,14 @@
+[Unit]
+Description=Flare Orbit Agent (single-threaded libmlx5 doorbell mode)
+After=network-online.target
+
+[Service]
+Environment="MLX5_SINGLE_THREADED=1"
+ExecStart=%h/.local/lib/flare-agent/flare agent --listen 0.0.0.0:29900 --core-cache "%h/flare/cores"
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

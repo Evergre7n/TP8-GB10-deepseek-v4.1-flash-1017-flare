@@ -1,0 +1,11 @@
+[Unit]
+Description=Pin Mellanox/NVIDIA ConnectX-7 mlx5 IRQs to Cortex-X925 CPU 16
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pin_mlx5_irqs.sh 16
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

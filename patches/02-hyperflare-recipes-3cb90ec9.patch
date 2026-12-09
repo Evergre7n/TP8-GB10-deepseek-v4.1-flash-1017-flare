@@ -1,0 +1,347 @@
+diff --git a/hyperflare_recipes/components/causal_prefix.py b/hyperflare_recipes/components/causal_prefix.py
+index 57c0ff8..2df0e43 100644
+--- a/hyperflare_recipes/components/causal_prefix.py
++++ b/hyperflare_recipes/components/causal_prefix.py
+@@ -18,7 +18,8 @@ import triton.language as tl
+ def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
+               ROW_STRIDE: tl.constexpr, COLUMN_STRIDE: tl.constexpr,
+               B: tl.constexpr, D: tl.constexpr, P: tl.constexpr,
+-              CAPACITY: tl.constexpr, BLOCK: tl.constexpr):
++              CAPACITY: tl.constexpr, BLOCK: tl.constexpr,
++              MIN_SURVIVAL: tl.constexpr = 0.0, MIN_STEP_CONF: tl.constexpr = 0.0):
+     row = tl.arange(0, BLOCK)
+     inside = row < B
+     submitted = tl.load(Submitted + row, inside, other=False) != 0
+@@ -44,6 +45,10 @@ def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
+         confidence = tl.load(Confidence + row * ROW_STRIDE + (length - 1) * COLUMN_STRIDE,
+                              eligible, other=0.).to(tl.float64)
+         probability = survival * confidence
++        if MIN_SURVIVAL > 0.0:
++            eligible = eligible & (probability >= MIN_SURVIVAL)
++        if MIN_STEP_CONF > 0.0:
++            eligible = eligible & (confidence >= MIN_STEP_CONF)
+         bits = probability.to(tl.int64, bitcast=True)
+         ordered = tl.where(bits < 0, bits ^ 0x7fffffffffffffff, bits)
+         maximum = tl.max(tl.where(eligible, ordered, -9223372036854775808), 0)
+@@ -74,7 +79,8 @@ class PreparedCausalPrefixAllocation:
+     """
+ 
+     def __init__(self, confidence, slots, submitted, source_valid, prefix_limits,
+-                 output_lengths, valid_output, *, token_capacity, request_capacity):
++                 output_lengths, valid_output, *, token_capacity, request_capacity,
++                 min_survival: float = 0.0, min_step_confidence: float = 0.0):
+         if confidence.device.type != "cuda":
+             raise ValueError("prefix allocation requires CUDA tensors")
+         if confidence.ndim != 2 or confidence.dtype != torch.float32:
+@@ -94,7 +100,8 @@ class PreparedCausalPrefixAllocation:
+                 raise ValueError("prefix allocation vectors require matching contiguous shapes, dtypes, and devices")
+         self.args = (confidence, slots, submitted, source_valid, prefix_limits, output_lengths, valid_output,
+                      confidence.stride(0), confidence.stride(1), batch, depth, token_capacity,
+-                     request_capacity, triton.next_power_of_2(batch))
++                     request_capacity, triton.next_power_of_2(batch),
++                     float(min_survival), float(min_step_confidence))
+ 
+     def functional(self):
+         self.geometry = self.args[7:]
+diff --git a/hyperflare_recipes/components/packed_speculation.py b/hyperflare_recipes/components/packed_speculation.py
+index c295581..50f90cf 100644
+--- a/hyperflare_recipes/components/packed_speculation.py
++++ b/hyperflare_recipes/components/packed_speculation.py
+@@ -61,7 +61,9 @@ class PreparedPackedSpeculativeRound:
+         submitted, source_valid, admitted = (torch.empty((b,), dtype=torch.bool, device=device) for _ in range(3))
+         self.allocator = PreparedCausalPrefixAllocation(confidence, slots, submitted, source_valid,
+             prefix_limits[:b], query_lengths, admitted, token_capacity=t.target_token_capacity,
+-            request_capacity=o.requests.capacity).functional()
++            request_capacity=o.requests.capacity,
++            min_survival=(0.16 if b == 1 else (0.12 if b == 2 else 0.10)),
++            min_step_confidence=(0.18 if b == 1 else 0.15)).functional()
+         if self.confidence_head is not None:
+             runtime = getattr(o, "result_runtime", None)
+             if runtime is None:
+diff --git a/hyperflare_recipes/components/vocabulary_sampling.py b/hyperflare_recipes/components/vocabulary_sampling.py
+index c00266a..3ee32a1 100644
+--- a/hyperflare_recipes/components/vocabulary_sampling.py
++++ b/hyperflare_recipes/components/vocabulary_sampling.py
+@@ -200,7 +200,21 @@ def _score_tiles(
+         value = tl.where(count > 0, repeated, value)
+         value -= (count > 0).to(tl.float32) * presence
+         value -= count.to(tl.float32) * frequency
+-    value = tl.div_rn(value, tl.where(temperature > 0, temperature, 1.0))
++    if SAMPLE:
++        if STEP == 0:
++            tau_s = 0.88
++        elif STEP == 1:
++            tau_s = 0.82
++        elif STEP == 2:
++            tau_s = 0.76
++        elif STEP == 3:
++            tau_s = 0.70
++        else:
++            tau_s = 0.65
++        eff_temp = tl.where(temperature > 0, temperature * tau_s, 1.0)
++    else:
++        eff_temp = tl.where(temperature > 0, temperature, 1.0)
++    value = tl.div_rn(value, eff_temp)
+     if tl.load(GrammarEnabled + slot) != 0:
+         allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)
+         present &= ((allowed >> (global_id % 32)) & 1) != 0
+@@ -377,7 +391,21 @@ def _score_tiles_markov_batched(
+                     value = tl.where(count > 0, repeated, value)
+                     value -= (count > 0).to(tl.float32) * presence
+                     value -= count.to(tl.float32) * frequency
+-                value = tl.div_rn(value, tl.where(temperature > 0, temperature, 1.0))
++                if SAMPLE:
++                    if STEP == 0:
++                        tau_s = 0.88
++                    elif STEP == 1:
++                        tau_s = 0.82
++                    elif STEP == 2:
++                        tau_s = 0.76
++                    elif STEP == 3:
++                        tau_s = 0.70
++                    else:
++                        tau_s = 0.65
++                    eff_temp = tl.where(temperature > 0, temperature * tau_s, 1.0)
++                else:
++                    eff_temp = tl.where(temperature > 0, temperature, 1.0)
++                value = tl.div_rn(value, eff_temp)
+                 if tl.load(GrammarEnabled + slot) != 0:
+                     allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)
+                     present = present & (((allowed >> (global_id % 32)) & 1) != 0)
+diff --git a/hyperflare_recipes/components/weights.py b/hyperflare_recipes/components/weights.py
+index 145b475..0b2df8b 100644
+--- a/hyperflare_recipes/components/weights.py
++++ b/hyperflare_recipes/components/weights.py
+@@ -1465,8 +1465,12 @@ class DirectWeightLoader:
+         # Pad ungated NVFP4 ReLU-squared intermediate widths to 128-channel MMA tiles.
+         # Because ReLU^2(0) == 0 and 16-element NVFP4 scale blocks do not cross the
+         # 16-aligned live boundary, zero-filled tail rows and columns preserve exact outputs.
+-        padded_local = ((local + 127) // 128 * 128) if (ungated and format == "nvfp4" and not sm103) else local
+-        w1_rows = padded_local if ungated else 2 * local
++        padded_local = (
++            ((local + 127) // 128 * 128)
++            if (ungated and format == "nvfp4" and not sm103)
++            else (((local + 63) // 64 * 64) if (format == "mxfp4" and local % 64 != 0 and not sm103) else local)
++        )
++        w1_rows = padded_local if ungated else 2 * padded_local
+         if not sm103:
+             activation_options = {"a16_max_tokens": a16_max_tokens}
+             if a4_prefill is not None:
+@@ -1490,9 +1494,9 @@ class DirectWeightLoader:
+         if format == "mxfp4" and not sm103:
+             packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
+             reuse13 = _mxfp4_source_reuse(w1_rows, hidden_size, activation_mode=activation_mode,
+-                                         packing=packing, n64_repack=local % 128 == 64)
+-            reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
+-                                        packing=packing, n64_repack=local % 128 == 64)
++                                         packing=packing, n64_repack=padded_local % 128 == 64)
++            reuse2 = _mxfp4_source_reuse(hidden_size, padded_local, activation_mode=activation_mode,
++                                        packing=packing, n64_repack=padded_local % 128 == 64)
+         alloc13 = (persistent_zeros if padded_local != local else persistent_empty) if reuse13[0] else (
+             torch.zeros if padded_local != local else torch.empty)
+         alloc2 = (persistent_zeros if padded_local != local else persistent_empty) if reuse2[0] else (
+@@ -1505,6 +1509,13 @@ class DirectWeightLoader:
+         w2 = alloc2((count, hidden_size, padded_local // 2), dtype=torch.uint8, device=self.device)
+         s13 = alloc_s13((count, w1_rows, hidden_size // group), dtype=scale_dtype, device=self.device)
+         s2 = alloc_s2((count, hidden_size, padded_local // group), dtype=scale_dtype, device=self.device)
++        w2_unpadded = s2_unpadded = None
++        if padded_local != local and format == "mxfp4":
++            s13.fill_(127)
++            s2.fill_(127)
++            if shared_columns is None:
++                w2_unpadded = torch.empty((count, hidden_size, local // 2), dtype=torch.uint8, device=self.device)
++                s2_unpadded = torch.empty((count, hidden_size, local // group), dtype=scale_dtype, device=self.device)
+         globals13, globals2 = [], []
+         shared = shared_columns
+         if shared is not None:
+@@ -1514,13 +1525,15 @@ class DirectWeightLoader:
+                 raise ValueError("shared column staging cannot hold this rank's down projections")
+         for index, prefix in enumerate(prefixes):
+             scales = {}
++            down_v_dst = w2_unpadded[index] if w2_unpadded is not None else w2[index, :, :local // 2]
++            down_s_dst = s2_unpadded[index] if s2_unpadded is not None else s2[index, :, :local // group]
+             part_targets = (
+                 ((up_name, w13[index, :local], s13[index, :local]),
+-                 (down_name, w2[index, :, :local // 2], s2[index, :, :local // group]))
++                 (down_name, down_v_dst, down_s_dst))
+                 if ungated else
+                 ((up_name, w13[index, :local], s13[index, :local]),
+-                 (gate_name, w13[index, local:], s13[index, local:]),
+-                 (down_name, w2[index], s2[index]))
++                 (gate_name, w13[index, padded_local:padded_local + local], s13[index, padded_local:padded_local + local]),
++                 (down_name, down_v_dst, down_s_dst))
+             )
+             for projection, values, blocks in part_targets:
+                 source = self._sources[f"{prefix}.{projection}.{weight_name}"]
+@@ -1602,6 +1615,10 @@ class DirectWeightLoader:
+             self._copy(target, values)
+             device_scales.append(target)
+         self._session.flush()
++        if w2_unpadded is not None:
++            w2[:, :, :local // 2].copy_(w2_unpadded)
++            s2[:, :, :local // group].copy_(s2_unpadded)
++            del w2_unpadded, s2_unpadded
+         if sm103:
+             if swiglu_clamp_after_silu:
+                 raise ValueError("SM103 FP4 experts do not support post-SiLU clamping")
+@@ -1629,8 +1646,9 @@ class DirectWeightLoader:
+             scale_name=scale_name, first=first, last=last, hidden_size=hidden_size,
+             local=local, group=group, format=format,
+             scale_compression=scale_compression, w13_layout=w13_layout)
+-        recorder(prepared)
+-        _defer_fp4_expert_provenance(prepared, recorder)
++        if padded_local == local:
++            recorder(prepared)
++            _defer_fp4_expert_provenance(prepared, recorder)
+         return prepared
+ 
+     def load_mxfp4_experts(
+@@ -1674,10 +1692,11 @@ class DirectWeightLoader:
+             raise ValueError("each routed expert group must use one complete MXFP4 scale encoding")
+         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
+         local, count = last - first, len(prefixes)
+-        key = count, hidden_size, local
++        padded_local = ((local + 63) // 64 * 64) if (local % 64 != 0) else local
++        key = count, hidden_size, padded_local
+         if key not in scale_scratch:
+             scale_scratch[key] = tuple(torch.empty(shape, dtype=torch.uint8, device=self.device)
+-                for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size)))
++                for shape in ((count, hidden_size // 32, 2 * padded_local), (count, padded_local // 32, hidden_size)))
+         if not any(encoded):
+             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
+                 projection_names=projection_names, scale_compression=scale_compression,
+diff --git a/hyperflare_recipes/recipes/deepseek41/bootstrap.py b/hyperflare_recipes/recipes/deepseek41/bootstrap.py
+index 5f1c3b8..b796170 100644
+--- a/hyperflare_recipes/recipes/deepseek41/bootstrap.py
++++ b/hyperflare_recipes/recipes/deepseek41/bootstrap.py
+@@ -287,7 +287,7 @@ class PreparationConfig(BasePreparationConfig):
+                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
+             if self.markov_head_quantization not in (None, "fp8"):
+                 raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
+-        worlds = (1,) if self.sm103 is not None else ((2, 3, 4, 6) if self.tiered_moe_offload.enabled else (3, 4, 6))
++        worlds = (1,) if self.sm103 is not None else ((2, 3, 4, 6, 8) if self.tiered_moe_offload.enabled else (3, 4, 6, 8))
+         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
+                 or len(set(placements)) != len(self.devices)
+                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
+@@ -762,7 +762,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
+     modes = serving_modes(config.dspark, config.mtp_only)
+ 
+     transient = contextlib.ExitStack()
+-    transient.enter_context(core_storage.transient())
++    transient.enter_context(core_storage.transient(allow_pinned=True))
+     _bind_reference_draft_heads(model, config)
+     from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
+ 
+@@ -1048,7 +1048,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
+     if feature_pool is not None:
+         feature_pool.release_backing()
+     try:
+-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
++        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
+             tuning = session.tune(show_progress=progress is not None, console=stage.console)
+         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
+         arena.release_preparation()
+@@ -1314,7 +1314,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+         num_layers=40,
+         num_experts=384,
+         hidden_size=5120,
+-        intermediate_size=2304 // shard.world_size,
++        intermediate_size=((2304 // shard.world_size + 63) // 64) * 64,
+         top_k=6,
+         kernel_cache=config.kernel_cache,
+         checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
+@@ -1327,7 +1327,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+         world_size=shard.world_size,
+     )
+     dfly_identity = None
+-    with core_storage.transient():
++    with core_storage.transient(allow_pinned=True):
+         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
+                                     dspark=config.dspark and not config.is_dfly2,
+                                     confidence=config.draft_tokens > 0 and not config.is_dfly2,
+@@ -1364,12 +1364,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+                 draft=dfly_weights,
+                 allocated_bytes=weights.allocated_bytes + dfly_weights.allocated_bytes,
+             )
++        if torch.cuda.get_device_properties(device).is_integrated:
++            from ignition.preparation.host_memory import release_page_cache
++
++            release_page_cache(manifest.shard_paths)
+         release_unused()
+     tiered.bind_weights(weights, device=device, core_storage=core_storage)
+     if progress is not None:
+         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
+     transient = contextlib.ExitStack()
+-    transient.enter_context(core_storage.transient())
++    transient.enter_context(core_storage.transient(allow_pinned=True))
+     if progress is not None:
+         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
+     sequence = torch.zeros(1, dtype=torch.int64, device=device)
+@@ -1647,7 +1651,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+     if feature_pool is not None:
+         feature_pool.release_backing()
+     try:
+-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
++        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
+             tuning = session.tune(show_progress=progress is not None and rank == 0,
+                                   console=stage.console)
+         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
+diff --git a/hyperflare_recipes/recipes/deepseek41/dfly2_weights.py b/hyperflare_recipes/recipes/deepseek41/dfly2_weights.py
+index 94d47be..a0dc538 100644
+--- a/hyperflare_recipes/recipes/deepseek41/dfly2_weights.py
++++ b/hyperflare_recipes/recipes/deepseek41/dfly2_weights.py
+@@ -210,6 +210,11 @@ class DFly2Weights:
+                 sw1 = _slice_padded_2d(loader, ffn + ".shared_experts.w1.weight", rows=inter_range, temporary=True)
+                 sw3 = _slice_padded_2d(loader, ffn + ".shared_experts.w3.weight", rows=inter_range, temporary=True)
+                 sw2 = _slice_padded_2d(loader, ffn + ".shared_experts.w2.weight", cols=inter_range, temporary=True)
++                padded_inter = ((sw1.shape[0] + 63) // 64) * 64
++                if padded_inter != sw1.shape[0]:
++                    sw1 = _pad_rows_bf16(sw1, padded_inter)
++                    sw3 = _pad_rows_bf16(sw3, padded_inter)
++                    sw2 = _pad_cols_bf16(sw2, padded_inter)
+                 shared = MLPWeights(pack_linear(torch.cat((sw1, sw3), dim=0)), pack_linear(sw2))
+                 routed = ExpertWeights(
+                     loader.load_tensor(ffn + ".gate.weight"),
+diff --git a/hyperflare_recipes/recipes/deepseek41/recipe.py b/hyperflare_recipes/recipes/deepseek41/recipe.py
+index a7e8d16..fae4c3b 100644
+--- a/hyperflare_recipes/recipes/deepseek41/recipe.py
++++ b/hyperflare_recipes/recipes/deepseek41/recipe.py
+@@ -121,8 +121,8 @@ class DeepSeek41Parameters(RecipeParameters):
+     # Single-host PCIe collectives (DcpAllToAll / DmaAllReduce) lack a TP3 gather and
+     # 24-element-aligned DMA fallback chunks; cross-host SM121 (GB10, 1 GPU/host over RoCE)
+     # uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
+-    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
+-    row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
++    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6, 8)
++    row_shard_prefill_world_sizes: tuple[int, ...] = (4, 8)
+ 
+     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
+         if context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus):
+@@ -299,15 +299,15 @@ def usage(prepared):
+ 
+ RECIPE = Recipe(
+     name="deepseek41",
+-    served_model_name="DeepSeek-V4.1-Flash",
++    served_model_name="deepseek-v41-flash-1017-unc",
+     prepare=prepare,
+     usage=usage,
+     speculative_methods=MappingProxyType({
+         "dspark": SpeculativeMethod(MappingProxyType({
+-            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)
++            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6, 8)
+         }), draft_bytes=7_932_874_632),
+         "dfly2": SpeculativeMethod(MappingProxyType({
+-            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6)
++            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6, 8)
+         }), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False),
+     }),
+     # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
+@@ -348,6 +348,6 @@ RECIPE = Recipe(
+     ),
+     max_images=4,
+     image_bytes=32 << 20,
+-    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
+-    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
++    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6, 8)}),
++    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6, 8)}),
+ )

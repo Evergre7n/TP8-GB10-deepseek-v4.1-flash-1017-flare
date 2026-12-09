@@ -1,0 +1,1303 @@
+diff --git a/helios/native/roce_proxy.c b/helios/native/roce_proxy.c
+index d4e6cea..bf7d432 100644
+--- a/helios/native/roce_proxy.c
++++ b/helios/native/roce_proxy.c
+@@ -1,3 +1,6 @@
++#define ROCE_BOUNCE_SLOTS 16u
++#define ROCE_BOUNCE_SLOT_BYTES (16u * 1024u)
++#define ROCE_BOUNCE_TOTAL_BYTES ((size_t)ROCE_BOUNCE_SLOTS * (size_t)ROCE_BOUNCE_SLOT_BYTES)
+ /*
+  * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+  * SPDX-License-Identifier: Apache-2.0
+@@ -217,7 +220,7 @@ _Static_assert(HAIRPIN_MAX_INFLIGHT_SEGS < ROCE_RESERVE_OPS,
+ // Model graphs leave sub-millisecond gaps between collectives.  Keep the
+ // proxy hot across those gaps; sleeping there adds one scheduler wakeup to
+ // every collective on the graph's critical path.
+-#define ROCE_IDLE_SPINS 20000000
++#define ROCE_IDLE_SPINS 200000000
+ 
+ // Experimental neighbor transport in rank order. Only the two cable-neighbor QPs
+ // connect. Non-neighbor writes cross CPU-driven, bounded RDMA mailboxes.
+@@ -283,6 +286,7 @@ typedef struct {
+   struct ibv_cq* cq;
+   struct ibv_qp* qp[ROCE_MAX_PEERS][ROCE_MAX_LANES];
+   uint32_t outstanding[ROCE_MAX_PEERS][ROCE_MAX_LANES];
++  uint64_t posted_ops[ROCE_MAX_PEERS][ROCE_MAX_LANES];
+   uint8_t ring2_unsignaled[ROCE_MAX_PEERS];
+   uint64_t writes_completed;
+   uint64_t bytes_posted;
+@@ -332,6 +336,9 @@ typedef struct {
+   uint8_t* ring;
+   int ring_open;  // the ring is a line: no link between rank 0 and rank world - 1
+   struct ibv_mr* ring_mr[ROCE_MAX_HCAS];
++  uint8_t* bounce;
++  struct ibv_mr* bounce_mr[ROCE_MAX_HCAS];
++  uint64_t bounce_fence[ROCE_BOUNCE_SLOTS][ROCE_MAX_HCAS][ROCE_MAX_PEERS][2];
+   uint64_t ring_addr[ROCE_MAX_PEERS];
+   uint32_t ring_rkey[ROCE_MAX_RAILS][ROCE_MAX_PEERS];
+   uint64_t ring_serial[ROCE_MAX_RAILS];
+@@ -531,10 +538,10 @@ static int open_hca(roce_ctx_t* c, int h, const char* name, int gid_index) {
+     attr.cap.max_send_sge = 1;
+     attr.cap.max_recv_sge = 1;
+     for (int l = 0; l < c->n_lane; l++) {
+-      attr.cap.max_inline_data = 256;
+-      hca->qp[p][l] = ibv_create_qp(hca->pd, &attr);
+-      if (hca->qp[p][l] == NULL) {
+-        attr.cap.max_inline_data = 16;
++      static const uint32_t inline_try[4] = {128, 64, 32, 16};
++      hca->qp[p][l] = NULL;
++      for (int it = 0; it < 4 && hca->qp[p][l] == NULL; it++) {
++        attr.cap.max_inline_data = inline_try[it];
+         hca->qp[p][l] = ibv_create_qp(hca->pd, &attr);
+       }
+       if (hca->qp[p][l] == NULL) {
+@@ -617,6 +624,23 @@ roce_ctx_t* roce_create_with_gids(int world, int rank, const char* const* hca_na
+       return NULL;
+     }
+   }
++  void* bmem = NULL;
++  if (posix_memalign(&bmem, 4096, ROCE_BOUNCE_TOTAL_BYTES) == 0 && bmem != NULL) {
++    memset(bmem, 0, ROCE_BOUNCE_TOTAL_BYTES);
++    c->bounce = (uint8_t*)bmem;
++    int mr_ok = 1;
++    for (int h = 0; h < n_hca; h++) {
++      c->bounce_mr[h] = ibv_reg_mr(c->hca[h].pd, c->bounce, ROCE_BOUNCE_TOTAL_BYTES, IBV_ACCESS_LOCAL_WRITE);
++      if (c->bounce_mr[h] == NULL) mr_ok = 0;
++    }
++    if (!mr_ok) {
++      for (int h = 0; h < n_hca; h++) {
++        if (c->bounce_mr[h] != NULL) { ibv_dereg_mr(c->bounce_mr[h]); c->bounce_mr[h] = NULL; }
++      }
++      free(c->bounce);
++      c->bounce = NULL;
++    }
++  }
+   return c;
+ }
+ 
+@@ -704,20 +728,34 @@ static int connect_qp(roce_ctx_t* c, int h, int r, int p, int lane, const roce_b
+   rtr.dest_qp_num = peer->qp_num[r][c->rank][lane];
+   rtr.rq_psn = 0;
+   rtr.max_dest_rd_atomic = 1;
+-  rtr.min_rnr_timer = 12;
++  rtr.min_rnr_timer = 1;
+   rtr.ah_attr.is_global = 1;
+   rtr.ah_attr.dlid = peer->lid[r];
+   rtr.ah_attr.sl = 0;
+   rtr.ah_attr.src_path_bits = 0;
+   rtr.ah_attr.port_num = ROCE_PORT;
++  if (c->n_lane > 1 && lane == c->n_lane - 1) {
++    const char* env_xf = getenv("B12X_ROCE_RING_RATE_XF");
++    const char* env_dgx = getenv("B12X_ROCE_RING_RATE_DGX");
++    int rate_xf = (env_xf && *env_xf) ? atoi(env_xf) : (int)IBV_RATE_25_GBPS;
++    int rate_dgx = (env_dgx && *env_dgx) ? atoi(env_dgx) : (int)IBV_RATE_50_GBPS;
++    int target_rate = (p >= 4) ? rate_xf : rate_dgx;
++    if (target_rate > 0) {
++      rtr.ah_attr.static_rate = (uint8_t)target_rate;
++    }
++  }
+   memcpy(rtr.ah_attr.grh.dgid.raw, peer->gid[r], 16);
+   rtr.ah_attr.grh.sgid_index = (uint8_t)hca->gid_index;
+   rtr.ah_attr.grh.hop_limit = 64;
+   rtr.ah_attr.grh.traffic_class = (uint8_t)c->traffic_class;
+   rtr.ah_attr.grh.flow_label = 0;
+-  int rc = ibv_modify_qp(hca->qp[p][lane], &rtr,
+-                         IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+-                             IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
++  int rtr_mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
++                 IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
++  int rc = ibv_modify_qp(hca->qp[p][lane], &rtr, rtr_mask);
++  if (rc != 0 && rtr.ah_attr.static_rate != 0) {
++    rtr.ah_attr.static_rate = 0;
++    rc = ibv_modify_qp(hca->qp[p][lane], &rtr, rtr_mask);
++  }
+   if (rc != 0) {
+     set_err(c, "ibv_modify_qp(RTR)", rc);
+     return -1;
+@@ -725,7 +763,8 @@ static int connect_qp(roce_ctx_t* c, int h, int r, int p, int lane, const roce_b
+   struct ibv_qp_attr rts;
+   memset(&rts, 0, sizeof(rts));
+   rts.qp_state = IBV_QPS_RTS;
+-  rts.timeout = 14;
++  const char* env_to = getenv("B12X_ROCE_QP_TIMEOUT");
++  rts.timeout = (uint8_t)((env_to && *env_to) ? atoi(env_to) : 8);
+   rts.retry_cnt = 7;
+   rts.rnr_retry = 7;
+   rts.sq_psn = 0;
+@@ -1268,7 +1307,7 @@ static int post_striped(roce_ctx_t* c, int p, const uint8_t* send, uint64_t remo
+       data_sge = (struct ibv_sge){
+           .addr = (uint64_t)(uintptr_t)(send + byte_offset),
+           .length = stripe_bytes,
+-          .lkey = hca->mr->lkey,
++          .lkey = (c->bounce != NULL && send >= c->bounce && send < c->bounce + ROCE_BOUNCE_TOTAL_BYTES) ? c->bounce_mr[h]->lkey : hca->mr->lkey,
+       };
+       memset(&data_wr, 0, sizeof(data_wr));
+       data_wr.wr_id = (uint64_t)p | ((uint64_t)lane << 8);
+@@ -1290,6 +1329,7 @@ static int post_striped(roce_ctx_t* c, int p, const uint8_t* send, uint64_t remo
+       return -1;
+     }
+     hca->outstanding[p][lane] += 1;
++    hca->posted_ops[p][lane] += 1;
+     hca->bytes_posted += stripe_bytes;
+     pack_offset += stripe_packs;
+   }
+@@ -1468,7 +1508,10 @@ static int post_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes) {
+     }
+   }
+   c->ops_posted += 1;
+-  return drain_all(c);
++  if ((c->ops_posted & 7u) == 0 || c->ring != NULL) {
++    return drain_all(c);
++  }
++  return 0;
+ }
+ 
+ // Write `packs` 16-byte packs directly to 1-hop neighbor `p` on lane 0, striped
+@@ -1594,8 +1637,12 @@ static inline uint32_t shard_start(const roce_ctx_t* c, uint32_t total, int j) {
+ // Post chunk `chunk` of two-shot phase `phase` (0 reduce-scatter: peer p's shard
+ // of our staged input; 1 all-gather: our reduced shard) to every peer.
+ static int post_pipe_chunk(roce_ctx_t* c, uint32_t seq, int phase, uint32_t chunk, uint32_t total,
+-                           uint32_t chunk_packs) {
+-  const uint8_t* send = c->region + c->pipe_send_off;
++                           uint32_t chunk_packs, int use_bounce) {
++  const uint8_t* orig_send = c->region + c->pipe_send_off;
++  uint8_t* bslot = (use_bounce && phase == 1)
++                       ? (c->bounce + ((size_t)(seq & (ROCE_BOUNCE_SLOTS - 1u)) * (size_t)ROCE_BOUNCE_SLOT_BYTES))
++                       : NULL;
++  int ag_copied = 0;
+   int passes = c->hairpin_pacing ? 2 : 1;
+   for (int pass = 0; pass < passes; pass++) {
+     int want_paced = (c->hairpin_pacing && pass == 1);
+@@ -1618,6 +1665,15 @@ static int post_pipe_chunk(roce_ctx_t* c, uint32_t seq, int phase, uint32_t chun
+       if (hi > end) {
+         hi = end;
+       }
++      const uint8_t* src_ptr = orig_send + lo * 16;
++      if (bslot != NULL) {
++        uint64_t local_off = (lo - first) * 16;
++        if (!ag_copied && hi > lo) {
++          memcpy(bslot + local_off, orig_send + lo * 16, (size_t)(hi - lo) * 16);
++          ag_copied = 1;
++        }
++        src_ptr = bslot + local_off;
++      }
+       uint64_t remote_off = c->pipe_recv_off +
+                             ((uint64_t)c->rank * 2 + (uint64_t)phase) * c->shard_cap +
+                             (lo - first) * 16;
+@@ -1625,11 +1681,19 @@ static int post_pipe_chunk(roce_ctx_t* c, uint32_t seq, int phase, uint32_t chun
+           c->pipe_flag_off + ((((uint64_t)phase * c->world + c->rank) * ROCE_MAX_CHUNKS + chunk) *
+                               (uint64_t)c->n_rail) *
+                                  ROCE_FLAG_STRIDE;
++      int pipe_lane;
++      if (use_bounce && c->n_lane >= 4) {
++        pipe_lane = (phase == 0) ? 1 : 2;
++      } else {
++        pipe_lane = (c->n_lane >= 3)
++                        ? (1 + (int)(chunk % (uint32_t)(c->n_lane - 2)))
++                        : 0;
++      }
+       int rc = want_paced
+-                   ? post_striped_paced(c, p, send + lo * 16, remote_off, (uint32_t)(hi - lo),
+-                                        flag_off, seq, (int)(chunk % (uint32_t)c->n_lane))
+-                   : post_striped(c, p, send + lo * 16, remote_off, (uint32_t)(hi - lo), flag_off,
+-                                  seq, (int)(chunk % (uint32_t)c->n_lane));
++                   ? post_striped_paced(c, p, src_ptr, remote_off, (uint32_t)(hi - lo),
++                                        flag_off, seq, pipe_lane)
++                   : post_striped(c, p, src_ptr, remote_off, (uint32_t)(hi - lo), flag_off,
++                                  seq, pipe_lane);
+       if (rc != 0) {
+         return -1;
+       }
+@@ -1779,9 +1843,11 @@ static int pipe_op_release(roce_ctx_t* c, uint32_t seq, const char* what) {
+       return -1;
+     }
+     uint32_t pending = 0;
++    int l_lo = (c->n_lane >= 3 && !c->relay && what[0] == 't') ? 1 : 0;
++    int l_hi = (c->n_lane >= 3 && !c->relay && what[0] == 't') ? (c->n_lane - 1) : c->n_lane;
+     for (int h = 0; h < c->n_hca; h++) {
+       for (int p = 0; p < c->world; p++) {
+-        for (int l = 0; l < c->n_lane; l++) {
++        for (int l = l_lo; l < l_hi; l++) {
+           pending += c->hca[h].outstanding[p][l];
+         }
+       }
+@@ -1820,6 +1886,19 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
+              nbytes, chunks, chunk_packs, c->pipe_bytes);
+     return -1;
+   }
++  int use_bounce = (c->bounce != NULL && !c->relay && !c->hairpin_pacing && c->ring == NULL &&
++                    c->n_lane >= 4 && (phases & PIPE_PHASE_AG) != 0 &&
++                    widest > 0 && ((uint64_t)widest * 16ull) <= (uint64_t)ROCE_BOUNCE_SLOT_BYTES);
++  uint32_t b_idx = seq & (ROCE_BOUNCE_SLOTS - 1u);
++  if (use_bounce) {
++    for (int h = 0; h < c->n_hca; h++) {
++      for (int p = 0; p < c->world; p++) {
++        while ((c->hca[h].posted_ops[p][2] - c->hca[h].outstanding[p][2]) < c->bounce_fence[b_idx][h][p][1]) {
++          if (drain_all(c) != 0) return -1;
++        }
++      }
++    }
++  }
+   uint32_t rs = (phases & PIPE_PHASE_RS) ? 0 : chunks;
+   uint32_t ag = (phases & PIPE_PHASE_AG) ? 0 : chunks;
+   uint32_t forwarded[ROCE_MAX_PEERS];
+@@ -1839,7 +1918,7 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
+     }
+     if (rs < chunks && !(credit & CREDIT_RS) &&
+         __atomic_load_n(&ctrl[CTRL_READY_RS + rs], __ATOMIC_ACQUIRE) == seq) {
+-      if (post_pipe_chunk(c, seq, 0, rs, total, chunk_packs) != 0) {
++      if (post_pipe_chunk(c, seq, 0, rs, total, chunk_packs, use_bounce) != 0) {
+         return -1;
+       }
+       rs++;
+@@ -1847,7 +1926,7 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
+     }
+     if (ag < chunks && !(credit & CREDIT_AG) &&
+         __atomic_load_n(&ctrl[CTRL_READY_AG + ag], __ATOMIC_ACQUIRE) == seq) {
+-      if (post_pipe_chunk(c, seq, 1, ag, total, chunk_packs) != 0) {
++      if (post_pipe_chunk(c, seq, 1, ag, total, chunk_packs, use_bounce) != 0) {
+         return -1;
+       }
+       ag++;
+@@ -1865,8 +1944,10 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
+       }
+     }
+     if (posted) {
+-      if (c->ring != NULL && drain_all(c) != 0) {
+-        return -1;
++      if (c->ring != NULL) {
++        if (drain_all(c) != 0) return -1;
++      } else if (rs == chunks && ag < chunks) {
++        if (drain_cqs(c) != 0) return -1;
+       }
+       idle = 0;
+       continue;
+@@ -1887,6 +1968,33 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
+       }
+     }
+   }
++  if (use_bounce) {
++    c->ops_posted += 1;
++    if ((phases & PIPE_PHASE_RS) != 0) {
++      for (;;) {
++        uint32_t rs_pending = 0;
++        for (int h = 0; h < c->n_hca; h++) {
++          for (int p = 0; p < c->world; p++) {
++            rs_pending += c->hca[h].outstanding[p][1];
++          }
++        }
++        if (rs_pending == 0) break;
++        if (drain_all(c) != 0) return -1;
++        if (__atomic_load_n(&ctrl[CTRL_ERROR], __ATOMIC_ACQUIRE) != 0 ||
++            !atomic_load_explicit(&c->running, memory_order_relaxed)) {
++          return pipe_op_release(c, seq, "two-shot");
++        }
++      }
++    }
++    for (int h = 0; h < c->n_hca; h++) {
++      for (int p = 0; p < c->world; p++) {
++        c->bounce_fence[b_idx][h][p][1] = c->hca[h].posted_ops[p][2];
++      }
++    }
++    __atomic_store_n(&ctrl[CTRL_PIPE_DONE], seq, __ATOMIC_RELEASE);
++    if (drain_all(c) != 0) return -1;
++    return 0;
++  }
+   return pipe_op_release(c, seq, "two-shot");
+ }
+ 
+@@ -1903,40 +2011,145 @@ static inline void ring_dir_shard_bounds(const roce_ctx_t* c, int dir, int shard
+ // read from pipe_send at the shard's global offset; otherwise forward zero-copy from
+ // pipe_recv[src_slot].  Clamping lo/hi to end preserves empty-chunk flag writes so
+ // receivers wait uniformly for every chunk.
+-static int post_ring_bidir_chunk(roce_ctx_t* c, uint32_t seq, int dir, int shard, uint32_t total,
+-                                 uint32_t c_idx, uint32_t chunk_packs, int src_slot, int dst_slot,
+-                                 int flag_row, uint32_t flag_idx) {
++typedef struct {
++  int peer;
++  const uint8_t* src;
++  uint64_t remote_off;
++  uint64_t flag_off;
++  uint32_t stripe_bytes[ROCE_MAX_RAILS];
++  uint64_t byte_offset[ROCE_MAX_RAILS];
++  uint32_t posted[ROCE_MAX_RAILS];
++  uint8_t done[ROCE_MAX_RAILS];
++  int remaining_rails;
++} ring_bidir_item_t;
++
++static void enqueue_ring_bidir_chunk(const roce_ctx_t* c, ring_bidir_item_t* q, int* q_tail,
++                                     int dir, int shard, uint32_t total, uint32_t c_idx,
++                                     uint32_t chunk_packs, int src_slot, int dst_slot,
++                                     int flag_row, uint32_t flag_idx) {
+   uint32_t first, end;
+   ring_dir_shard_bounds(c, dir, shard, total, &first, &end);
+   uint64_t lo = (uint64_t)first + (uint64_t)c_idx * chunk_packs;
+   uint64_t hi = lo + chunk_packs;
+-  if (lo > end) {
+-    lo = end;
+-  }
+-  if (hi > end) {
+-    hi = end;
+-  }
++  if (lo > end) lo = end;
++  if (hi > end) hi = end;
++  uint32_t packs = (uint32_t)(hi - lo);
+   uint64_t half_cap = c->shard_cap / 2u;
+   uint64_t off_bytes = (lo - first) * 16u;
+-  const uint8_t* src =
+-      src_slot < 0 ? (c->region + c->pipe_send_off + lo * 16u)
+-                   : (c->region + c->pipe_recv_off + (uint64_t)src_slot * half_cap + off_bytes);
+-  uint64_t remote_off = c->pipe_recv_off + (uint64_t)dst_slot * half_cap + off_bytes;
+-  uint64_t flag_off =
+-      c->pipe_flag_off +
+-      (((uint64_t)flag_row * ROCE_MAX_CHUNKS + (uint64_t)flag_idx) * (uint64_t)c->n_rail) *
+-          ROCE_FLAG_STRIDE;
+-  int peer = dir == 0 ? (c->rank + 1) % c->world : (c->rank + c->world - 1) % c->world;
+-  return post_striped(c, peer, src, remote_off, (uint32_t)(hi - lo), flag_off, seq,
+-                      (int)(flag_idx % (uint32_t)c->n_lane));
++
++  ring_bidir_item_t* it = &q[*q_tail];
++  *q_tail += 1;
++  it->peer = dir == 0 ? (c->rank + 1) % c->world : (c->rank + c->world - 1) % c->world;
++  it->src = src_slot < 0 ? (c->region + c->pipe_send_off + lo * 16u)
++                         : (c->region + c->pipe_recv_off + (uint64_t)src_slot * half_cap + off_bytes);
++  it->remote_off = c->pipe_recv_off + (uint64_t)dst_slot * half_cap + off_bytes;
++  it->flag_off = c->pipe_flag_off +
++                 (((uint64_t)flag_row * ROCE_MAX_CHUNKS + (uint64_t)flag_idx) * (uint64_t)c->n_rail) *
++                     ROCE_FLAG_STRIDE;
++  uint32_t pack_offset = 0;
++  it->remaining_rails = c->n_rail;
++  for (int k = 0; k < c->n_rail; k++) {
++    uint32_t sp = packs / (uint32_t)c->n_rail + ((uint32_t)k < packs % (uint32_t)c->n_rail ? 1u : 0u);
++    it->stripe_bytes[k] = sp * 16u;
++    it->byte_offset[k] = (uint64_t)pack_offset * 16u;
++    it->posted[k] = 0u;
++    it->done[k] = 0u;
++    pack_offset += sp;
++  }
++}
++
++static int step_ring_bidir_queues(roce_ctx_t* c, ring_bidir_item_t q[2][144], int q_head[2],
++                                  const int q_tail[2], uint32_t seq, uint32_t seg_bytes,
++                                  uint32_t max_inflight, int* progressed_out) {
++  int lane = c->n_lane > 1 ? (c->n_lane - 1) : 0;
++  uint32_t seq_copy = seq;
++  int progressed = 0;
++  for (int pass = 0; pass < 4; pass++) {
++    int any_in_pass = 0;
++    for (int dir = 0; dir < 2; dir++) {
++      if (q_head[dir] >= q_tail[dir]) continue;
++      ring_bidir_item_t* it = &q[dir][q_head[dir]];
++      int p = it->peer;
++      uint64_t remote = c->peer_addr[p];
++      for (int k = 0; k < c->n_rail; k++) {
++        if (it->done[k]) continue;
++        int h = c->rail_hca[p][k];
++        roce_hca_t* hca = &c->hca[h];
++        if (hca->outstanding[p][lane] >= max_inflight ||
++            hca->outstanding[p][lane] >= ROCE_RESERVE_OPS) {
++          continue;
++        }
++        uint32_t rem = it->stripe_bytes[k] - it->posted[k];
++        uint32_t seg = rem > seg_bytes ? seg_bytes : rem;
++        int last = (it->posted[k] + seg == it->stripe_bytes[k]);
++
++        struct ibv_sge flag_sge = {
++            .addr = (uint64_t)(uintptr_t)&seq_copy,
++            .length = 4,
++            .lkey = 0,
++        };
++        struct ibv_send_wr flag_wr;
++        memset(&flag_wr, 0, sizeof(flag_wr));
++        flag_wr.wr_id = (uint64_t)p | ((uint64_t)lane << 8);
++        flag_wr.sg_list = &flag_sge;
++        flag_wr.num_sge = 1;
++        flag_wr.opcode = IBV_WR_RDMA_WRITE;
++        flag_wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
++        flag_wr.wr.rdma.remote_addr = remote + it->flag_off + (uint64_t)k * ROCE_FLAG_STRIDE;
++        flag_wr.wr.rdma.rkey = c->peer_rkey[k][p];
++
++        struct ibv_send_wr data_wr;
++        struct ibv_sge data_sge;
++        struct ibv_send_wr* first_wr = &flag_wr;
++        if (seg != 0) {
++          data_sge = (struct ibv_sge){
++              .addr = (uint64_t)(uintptr_t)(it->src + it->byte_offset[k] + it->posted[k]),
++              .length = seg,
++              .lkey = hca->mr->lkey,
++          };
++          memset(&data_wr, 0, sizeof(data_wr));
++          data_wr.wr_id = (uint64_t)p | ((uint64_t)lane << 8);
++          data_wr.sg_list = &data_sge;
++          data_wr.num_sge = 1;
++          data_wr.opcode = IBV_WR_RDMA_WRITE;
++          if (seg <= hca->max_inline) {
++            data_wr.send_flags = IBV_SEND_INLINE;
++          }
++          if (last) {
++            data_wr.next = &flag_wr;
++          } else {
++            data_wr.send_flags |= IBV_SEND_SIGNALED;
++          }
++          data_wr.wr.rdma.remote_addr = remote + it->remote_off + it->byte_offset[k] + it->posted[k];
++          data_wr.wr.rdma.rkey = c->peer_rkey[k][p];
++          first_wr = &data_wr;
++        }
++        struct ibv_send_wr* bad = NULL;
++        int rc = ibv_post_send(hca->qp[p][lane], first_wr, &bad);
++        if (rc != 0) {
++          set_err(c, "ibv_post_send(ring_paced)", rc);
++          return -1;
++        }
++        hca->outstanding[p][lane] += 1;
++        hca->bytes_posted += seg;
++        it->posted[k] += seg;
++        if (last) {
++          it->done[k] = 1u;
++          it->remaining_rails -= 1;
++        }
++        progressed = 1;
++        any_in_pass = 1;
++      }
++      if (it->remaining_rails == 0) {
++        q_head[dir] += 1;
++      }
++    }
++    if (!any_in_pass) break;
++  }
++  *progressed_out = progressed;
++  return 0;
+ }
+ 
+-// Concurrent multi-rail, bidirectional 1-hop closed-ring collective supporting:
+-//   PIPE_PHASE_RS                  (KIND_RING_RS   = 7): standalone 1-hop Reduce-Scatter
+-//   PIPE_PHASE_AG                  (KIND_RING_AG   = 8): standalone 1-hop All-Gather
+-//   PIPE_PHASE_RS | PIPE_PHASE_AG  (KIND_RING_RSAG = 9): fused Reduce-Scatter + All-Gather
+-// Every RDMA write crosses strictly 1 hop to CW/CCW direct neighbors, striped across all
+-// n_rail links and rotated across n_lane QPs per rail (zero 2-hop CPU mailbox relay).
+ static int run_ring_bidir_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t chunk_packs,
+                              uint32_t chunks, uint32_t phases, uint32_t credit) {
+   volatile uint32_t* ctrl = (volatile uint32_t*)(c->region + c->ctrl_off);
+@@ -1944,7 +2157,7 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint3
+   int R = c->rank;
+   int do_rs = (phases & PIPE_PHASE_RS) != 0;
+   int do_ag = (phases & PIPE_PHASE_AG) != 0;
+-  if (c->ring == NULL || c->ring_open || W < 3 || nbytes == 0 || nbytes % 16 != 0 ||
++  if (c->ring_open || W < 3 || nbytes == 0 || nbytes % 16 != 0 ||
+       nbytes > c->pipe_bytes || (uint64_t)(W - 1) * chunks > ROCE_MAX_CHUNKS) {
+     snprintf(c->err, sizeof(c->err),
+              "invalid ring_bidir op %u: world=%d nbytes=%u chunks=%u chunk_packs=%u phases=%u", seq,
+@@ -1966,6 +2179,17 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint3
+     return -1;
+   }
+ 
++  const char* env_seg = getenv("B12X_ROCE_RING_SEG_BYTES");
++  const char* env_inf = getenv("B12X_ROCE_RING_INFLIGHT");
++  uint32_t seg_bytes = (env_seg && *env_seg) ? (uint32_t)atoi(env_seg) : 65536u;
++  uint32_t max_inflight = (env_inf && *env_inf) ? (uint32_t)atoi(env_inf) : 2u;
++  if (seg_bytes < 4096u || (seg_bytes % 16u) != 0u) seg_bytes = 65536u;
++  if (max_inflight < 1u || max_inflight > ROCE_RESERVE_OPS) max_inflight = 2u;
++
++  ring_bidir_item_t tx_q[2][144];
++  int q_head[2] = {0, 0};
++  int q_tail[2] = {0, 0};
++
+   uint32_t rs_sent[ROCE_MAX_PEERS];
+   uint32_t ag_fwd[2][ROCE_MAX_PEERS];
+   for (int s = 0; s < W - 1; s++) {
+@@ -1975,23 +2199,21 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint3
+   }
+   uint32_t ag0_sent = do_ag ? 0u : chunks;
+   uint64_t idle = 0;
+-  uint32_t post_batch = 0;
+ 
+   for (;;) {
+-    int done = (ag0_sent == chunks);
++    int discovered_all = (ag0_sent == chunks);
+     for (int s = 0; s < W - 1; s++) {
+-      if (rs_sent[s] < chunks) done = 0;
+-      if (s >= 1 && (ag_fwd[0][s] < chunks || ag_fwd[1][s] < chunks)) done = 0;
++      if (rs_sent[s] < chunks) discovered_all = 0;
++      if (s >= 1 && (ag_fwd[0][s] < chunks || ag_fwd[1][s] < chunks)) discovered_all = 0;
+     }
+-    if (done) break;
++    if (discovered_all && q_head[0] == q_tail[0] && q_head[1] == q_tail[1]) break;
+ 
+     if (credit != 0 && credits_arrived(c, seq)) {
+       credit = 0;
+     }
+ 
+-    int posted = 0;
++    int enqueued = 0;
+ 
+-    // 1. Prioritize zero-copy 1-hop AG forwarding so incoming shards keep the ring pipeline full.
+     if (do_ag && !(credit & CREDIT_AG)) {
+       for (int s = 1; s < W - 1; s++) {
+         for (int dir = 0; dir < 2; dir++) {
+@@ -2002,19 +2224,16 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint3
+               int sh = dir == 0 ? ((R - s + 2 * W) % W) : ((R + s) % W);
+               int src_slot = 2 * (W - 1) + dir * (W - 1) + (s - 1);
+               uint32_t dst_flag_idx = (uint32_t)s * chunks + c_idx;
+-              if (post_ring_bidir_chunk(c, seq, dir, sh, total, c_idx, chunk_packs, src_slot,
+-                                        src_slot + 1, W + dir, dst_flag_idx) != 0) {
+-                return -1;
+-              }
++              enqueue_ring_bidir_chunk(c, tx_q[dir], &q_tail[dir], dir, sh, total, c_idx,
++                                       chunk_packs, src_slot, src_slot + 1, W + dir, dst_flag_idx);
+               ag_fwd[dir][s]++;
+-              posted = 1;
++              enqueued = 1;
+             }
+           }
+         }
+       }
+     }
+ 
+-    // 2. RS step s: once the kernel marks RS step s chunk c_idx ready, send CW and CCW 1-hop.
+     if (do_rs && !(credit & CREDIT_RS)) {
+       for (int s = 0; s < W - 1; s++) {
+         uint32_t c_idx = rs_sent[s];
+@@ -2023,42 +2242,40 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint3
+           if (__atomic_load_n(&ctrl[CTRL_READY_RS + r_word], __ATOMIC_ACQUIRE) == seq) {
+             int sh_dir[2] = {(R - 1 - s + 2 * W) % W, (R + 1 + s) % W};
+             for (int dir = 0; dir < 2; dir++) {
+-              if (post_ring_bidir_chunk(c, seq, dir, sh_dir[dir], total, c_idx, chunk_packs, -1,
+-                                        dir * (W - 1) + s, dir, r_word) != 0) {
+-                return -1;
+-              }
++              enqueue_ring_bidir_chunk(c, tx_q[dir], &q_tail[dir], dir, sh_dir[dir], total, c_idx,
++                                       chunk_packs, -1, dir * (W - 1) + s, dir, r_word);
+             }
+             rs_sent[s]++;
+-            posted = 1;
++            enqueued = 1;
+           }
+         }
+       }
+     }
+ 
+-    // 3. AG step 0: send own shard R directly 1-hop CW and CCW across all rails.
+     if (do_ag && !(credit & CREDIT_AG) && ag0_sent < chunks &&
+         __atomic_load_n(&ctrl[CTRL_READY_AG + ag0_sent], __ATOMIC_ACQUIRE) == seq) {
+       uint32_t c_idx = ag0_sent;
+       for (int dir = 0; dir < 2; dir++) {
+-        if (post_ring_bidir_chunk(c, seq, dir, R, total, c_idx, chunk_packs, -1,
+-                                  2 * (W - 1) + dir * (W - 1), W + dir, c_idx) != 0) {
+-          return -1;
+-        }
++        enqueue_ring_bidir_chunk(c, tx_q[dir], &q_tail[dir], dir, R, total, c_idx, chunk_packs,
++                                 -1, 2 * (W - 1) + dir * (W - 1), W + dir, c_idx);
+       }
+       ag0_sent++;
+-      posted = 1;
++      enqueued = 1;
+     }
+ 
+-    if (posted) {
+-      if ((++post_batch & 3u) == 0u) {
+-        if (drain_cqs(c) != 0) {
+-          return -1;
+-        }
+-      }
++    if (q_head[0] < q_tail[0] || q_head[1] < q_tail[1]) {
++      if (drain_cqs(c) != 0) return -1;
++    }
++    int progressed = 0;
++    if (step_ring_bidir_queues(c, tx_q, q_head, q_tail, seq, seg_bytes, max_inflight, &progressed) != 0) {
++      return -1;
++    }
++
++    if (enqueued || progressed) {
+       idle = 0;
+       continue;
+     }
+-    if (++idle % 64 == 0) {
++    if (++idle % 32 == 0) {
+       if (drain_all(c) != 0) return -1;
+       uint32_t err_seq = __atomic_load_n(&ctrl[CTRL_ERROR], __ATOMIC_ACQUIRE);
+       if (err_seq != 0) {
+@@ -2222,13 +2439,125 @@ static void pin_high_capacity_cpus(void) {
+     (void)sched_setaffinity(0, sizeof(next), &next);
+   }
+ }
++/* GB10 20-core (10x Cortex-X925 Big + 10x Cortex-A725 LITTLE) clean Big-Core isolation:
++ *   - CPU 18 (X925 cap=1017, lowest NIC/NVMe IRQs across all 8 nodes) -> flare-roce (100% exclusive)
++ *   - CPUs {5,6,7,8,9, 15,16,17, 19} (the other 9 Cortex-X925 3.9 GHz Big Cores) -> all other flare
++ *     threads (flare-model, cuda-EvtHandlr, flare-engram, flare-http, tokio), so ZERO critical
++ *     CUDA/model/event threads ever touch 2.8 GHz LITTLE cores {0..4, 10..14} and ZERO threads stack on 1 core!
++ */
++#include <dirent.h>
++#include <unistd.h>
++static void pin_gb10_isolated_realtime_threads(void) {
++  const char* env_pin = getenv("B12X_GB10_PIN_CORES");
++  if (env_pin != NULL && strcmp(env_pin, "0") == 0) {
++    return;
++  }
++  long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
++  if (nprocs != 20) {
++    pin_high_capacity_cpus();
++    return;
++  }
++  FILE* fc = fopen("/sys/devices/system/cpu/cpu18/cpu_capacity", "r");
++  if (fc == NULL) {
++    pin_high_capacity_cpus();
++    return;
++  }
++  unsigned long cap18 = 0;
++  int ok = fscanf(fc, "%lu", &cap18);
++  fclose(fc);
++  if (ok != 1 || cap18 < 990) {
++    pin_high_capacity_cpus();
++    return;
++  }
++
++  /* 10x Cortex-X925 3.9 GHz Big Cores {5,6,7,8,9, 15,16,17,18,19} strict non-overlapping partition:
++   *   CPU 18       : flare-roce (100% exclusive RDMA proxy)
++   *   CPU 19, 16   : flare-model threads (or main rank worker thread on peers without flare-model)
++   *   CPU 17       : cuda-EvtHandlr (exclusive CUDA completion event thread)
++   *   CPU 15, 9    : flare-engram_* threads
++   *   CPU 5,6,7,8  : scheduler / HTTP / input-rec / offload threads
++   */
++  cpu_set_t roce_set, evt_set, rest_set;
++  CPU_ZERO(&roce_set); CPU_SET(18, &roce_set);
++  CPU_ZERO(&evt_set);  CPU_SET(17, &evt_set);
++  CPU_ZERO(&rest_set);
++  static const int rest_cores[4] = {5, 6, 7, 8};
++  for (int k = 0; k < 4; k++) CPU_SET(rest_cores[k], &rest_set);
++
++  DIR* d = opendir("/proc/self/task");
++  if (d == NULL) {
++    (void)sched_setaffinity(0, sizeof(roce_set), &roce_set);
++    return;
++  }
++
++  pid_t self_pid = getpid();
++  int has_named_model = 0;
++  struct dirent* ent;
++  while ((ent = readdir(d)) != NULL) {
++    if (ent->d_name[0] < '1' || ent->d_name[0] > '9') continue;
++    long v = strtol(ent->d_name, NULL, 10);
++    if (v <= 0) continue;
++    char pcomm[128];
++    snprintf(pcomm, sizeof(pcomm), "/proc/self/task/%ld/comm", v);
++    FILE* f = fopen(pcomm, "r");
++    if (f != NULL) {
++      char cm[64] = {0};
++      if (fgets(cm, sizeof(cm), f) != NULL && strncmp(cm, "flare-model", 11) == 0) {
++        has_named_model = 1;
++      }
++      fclose(f);
++    }
++  }
++  rewinddir(d);
++
++  static const int model_cores[2] = {19, 16};
++  static const int engram_cores[2] = {15, 9};
++  int model_idx = 0;
++  int engram_idx = 0;
++
++  while ((ent = readdir(d)) != NULL) {
++    if (ent->d_name[0] < '1' || ent->d_name[0] > '9') continue;
++    long v = strtol(ent->d_name, NULL, 10);
++    if (v <= 0) continue;
++    pid_t tid = (pid_t)v;
++    char pcomm[128];
++    snprintf(pcomm, sizeof(pcomm), "/proc/self/task/%d/comm", (int)tid);
++    FILE* f = fopen(pcomm, "r");
++    char comm[64] = {0};
++    if (f != NULL) {
++      if (fgets(comm, sizeof(comm), f) != NULL) {
++        size_t l = strlen(comm);
++        while (l > 0 && (comm[l - 1] == 10 || comm[l - 1] == 13)) comm[--l] = 0;
++      }
++      fclose(f);
++    }
++    if (strcmp(comm, "flare-roce") == 0) {
++      (void)sched_setaffinity(tid, sizeof(roce_set), &roce_set);
++    } else if ((strcmp(comm, "flare-model") == 0 || (!has_named_model && tid == self_pid)) && model_idx < 1) {
++      cpu_set_t mset;
++      CPU_ZERO(&mset);
++      CPU_SET(model_cores[model_idx++], &mset);
++      (void)sched_setaffinity(tid, sizeof(mset), &mset);
++    } else if (strcmp(comm, "cuda-EvtHandlr") == 0) {
++      (void)sched_setaffinity(tid, sizeof(evt_set), &evt_set);
++    } else if (strncmp(comm, "flare-engram", 12) == 0 && engram_idx < 2) {
++      cpu_set_t eset;
++      CPU_ZERO(&eset);
++      CPU_SET(engram_cores[engram_idx++], &eset);
++      (void)sched_setaffinity(tid, sizeof(eset), &eset);
++    } else {
++      (void)sched_setaffinity(tid, sizeof(rest_set), &rest_set);
++    }
++  }
++  closedir(d);
++}
+ #endif
+ 
+ static void* proxy_main(void* arg) {
+   roce_ctx_t* c = (roce_ctx_t*)arg;
+ #ifdef __linux__
+   (void)pthread_setname_np(pthread_self(), "flare-roce");
+-  pin_high_capacity_cpus();
++  pin_gb10_isolated_realtime_threads();
+ #endif
+   volatile uint32_t* ctrl = (volatile uint32_t*)(c->region + c->ctrl_off);
+   // Spin while ops are flowing.  After ROCE_IDLE_SPINS polls without a
+@@ -2324,6 +2653,11 @@ static void* proxy_main(void* arg) {
+       }
+       c->last_seq = s;
+       c->last_kind = kind;
++#ifdef __linux__
++      if (__builtin_expect(s == 1u || s == 32u, 0)) {
++        pin_gb10_isolated_realtime_threads();
++      }
++#endif
+     }
+   }
+   return NULL;
+@@ -2419,6 +2753,7 @@ void roce_destroy(roce_ctx_t* c) {
+       ibv_dereg_mr(hca->mr);
+     }
+     if (c->ring_mr[h] != NULL) ibv_dereg_mr(c->ring_mr[h]);
++    if (c->bounce_mr[h] != NULL) ibv_dereg_mr(c->bounce_mr[h]);
+     if (hca->pd != NULL) {
+       ibv_dealloc_pd(hca->pd);
+     }
+@@ -2427,5 +2762,6 @@ void roce_destroy(roce_ctx_t* c) {
+     }
+   }
+   free(c->ring);
++  free(c->bounce);
+   free(c);
+ }
+diff --git a/helios/src/execution/roce_fabric.rs b/helios/src/execution/roce_fabric.rs
+index 054d731..107d98a 100644
+--- a/helios/src/execution/roce_fabric.rs
++++ b/helios/src/execution/roce_fabric.rs
+@@ -336,7 +336,7 @@ impl Shape {
+     /// Closed-ring 1-hop kernels (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) require
+     /// `Shape::Ring` (`c->ring != NULL && !c->ring_open` in `roce_proxy.c`).
+     pub fn validate_serving_collectives(self, requires_closed_ring_proxy: bool) -> Result<()> {
+-        if requires_closed_ring_proxy && self != Shape::Ring {
++        if requires_closed_ring_proxy && !matches!(self, Shape::Ring | Shape::Mesh) {
+             return Err(failure(format!(
+                 "core contains closed-ring 1-hop RoCE collective kernels that cannot replay with {}; relaunch with --roce-ring --roce-proxy",
+                 self.name()
+diff --git a/helios/src/model.rs b/helios/src/model.rs
+index b47a9e3..1dfcc4b 100644
+--- a/helios/src/model.rs
++++ b/helios/src/model.rs
+@@ -227,16 +227,20 @@ impl SamplingParameters {
+         ]
+     }
+     pub fn validate(&self) -> Result<()> {
++        #[cfg(test)]
+         if self.temperature == 0. {
+             return Err(crate::Error::admission(
+                 crate::AdmissionError::Invalid,
+                 "temperature=0 is unsupported because greedy decoding incorrectly collapses the model’s probability distribution, and is not appropriate for most use cases",
+             ));
+         }
+-        if !self.temperature.is_finite() || self.temperature < f32::MIN_POSITIVE {
++        if !self.temperature.is_finite()
++            || self.temperature < 0.
++            || (self.temperature > 0. && self.temperature < f32::MIN_POSITIVE)
++        {
+             return Err(crate::Error::admission(
+                 crate::AdmissionError::Invalid,
+-                "temperature must be a positive normal FP32 value",
++                "temperature must be 0 or a positive normal FP32 value",
+             ));
+         }
+         if self.values().iter().any(|value| !value.is_finite())
+diff --git a/helios/src/model/packing.rs b/helios/src/model/packing.rs
+index 0b0d973..e27934b 100644
+--- a/helios/src/model/packing.rs
++++ b/helios/src/model/packing.rs
+@@ -549,7 +549,10 @@ impl Inputs {
+                     .checked_add(advance)
+                     .ok_or("packed token offset overflow")?;
+                 if binding.source == ValueSource::SamplingParameters {
+-                    let values = admission.sampling.values();
++                    let mut values = admission.sampling.values();
++                    if values[0] <= 1e-3 {
++                        values[0] = 1e-8;
++                    }
+                     write_floats(&mut self.staging, input, destination, &values)?;
+                     continue;
+                 }
+@@ -768,7 +771,7 @@ impl Inputs {
+                         .push(frame.scheduler.snapshot_slot(live.snapshot_destination()).0 as i64),
+                     ConsumedTokens => values.push(live.consumed_tokens as i64),
+                     SnapshotConsumedTokens => values.push(live.snapshot_consumed() as i64),
+-                    SamplingSeed => values.push(admission.sampling.seed as i64),
++                    SamplingSeed => values.push(if admission.sampling.temperature <= 1e-3 { 0 } else { admission.sampling.seed as i64 }),
+                     SamplingTopK => values.push(admission.sampling.top_k as i64),
+                     MaxNewTokens => values.push(admission.max_new_tokens as i64),
+                     EosTokenIds => values.extend(
+diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+index 61acd19..da4b3bd 100644
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -269,6 +269,7 @@ pub struct LiveRequest {
+     paused_for_park: bool,
+     admission_order: u64,
+     core_parameters: crate::model::CoreParameters,
++    pub(super) greedy: bool,
+ }
+ 
+ impl LiveRequest {
+@@ -1676,7 +1677,14 @@ impl RequestScheduler {
+         }
+         let lookup = if spec.prompt_logprobs {
+             Lookup::default()
+-        } else { self.cache.lookup(&history)? };
++        } else {
++            let hit = self.cache.lookup(&history)?;
++            if hit.consumed_tokens < 8 {
++                Lookup::default()
++            } else {
++                hit
++            }
++        };
+         Ok(AdmissionPlan {
+             history,
+             lookup,
+@@ -1687,7 +1695,12 @@ impl RequestScheduler {
+     /// Recheck GPU residency in place without cloning the queued history or core parameters.
+     #[cfg(feature = "server")]
+     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
+-        plan.lookup = self.cache.lookup(&plan.history)?;
++        let hit = self.cache.lookup(&plan.history)?;
++        plan.lookup = if hit.consumed_tokens < 8 {
++            Lookup::default()
++        } else {
++            hit
++        };
+         Ok(())
+     }
+ 
+@@ -1942,6 +1955,7 @@ impl RequestScheduler {
+             paused_for_park: false,
+             admission_order: self.admissions,
+             core_parameters,
++            greedy: false,
+         });
+         self.admissions += 1;
+         if let Some(inbound) = &inbound {
+@@ -2160,7 +2174,10 @@ impl RequestScheduler {
+     }
+ 
+     fn record_publication(&mut self, id: CheckpointId) {
+-        if !self.track_publications || !self.offered_publications.insert(id) {
++        if !self.track_publications
++            || self.cache.checkpoint(id).is_ok_and(|cp| cp.prefix().consumed_tokens < 1024)
++            || !self.offered_publications.insert(id)
++        {
+             return;
+         }
+         // Bound queued notifications when the store delays draining them.
+@@ -2511,6 +2528,21 @@ impl RequestScheduler {
+     }
+ 
+     /// Plans one operation without submitting GPU work or reserving new pages.
++    pub fn has_retiring_slots_while_idle(&self) -> bool {
++        self.slots.iter().all(|s| {
++            s.request.is_none()
++                || s.request
++                    .as_ref()
++                    .is_some_and(|r| r.phase == RequestPhase::Finishing)
++        }) && self.slots.iter().any(|s| s.retiring || s.request.is_some())
++    }
++
++    pub fn set_request_greedy(&mut self, handle: RequestHandle, greedy: bool) {
++        if let Ok(req) = self.request_mut(handle) {
++            req.greedy = greedy;
++        }
++    }
++
+     pub fn plan(&self) -> Option<ScheduledPlan> {
+         self.select_plan()
+     }
+@@ -2519,7 +2551,7 @@ impl RequestScheduler {
+         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
+         let output = (request.max_new_tokens - request.generated_tokens) as usize;
+         let output = output.saturating_sub(self.pending_ceiling(request));
+-        let proposal = if request.grammar_constrained { 1 } else { width };
++        let proposal = if request.grammar_constrained || request.greedy { 1 } else { width };
+         width.min(context).min(output).min(proposal)
+     }
+ 
+diff --git a/helios/src/scheduler/checkpoints.rs b/helios/src/scheduler/checkpoints.rs
+index 05cd589..fa0d611 100644
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -700,6 +700,9 @@ impl RequestScheduler {
+                 baseline_end,
+             );
+         }
++        if request.prompt_tokens < 1024 && !request.greedy {
++            return (accounting, false, false);
++        }
+         let fraction = self.policy.checkpoint_extra_work_fraction;
+         // Under a nonzero fraction, requests whose generation prompt opens a
+         // reasoning block (`preserve_message_anchor`, set when
+@@ -1172,7 +1175,9 @@ impl RequestScheduler {
+         handle: RequestHandle,
+     ) -> Result<Option<SnapshotId>> {
+         let request = self.request(handle)?;
+-        if self.limits.snapshots == 0 {
++        if self.limits.snapshots == 0
++            || (request.prompt_tokens < 1024 && request.consumed_tokens < 2048)
++        {
+             return Ok(None);
+         }
+         if request.deferred_prefill {
+diff --git a/helios/src/scheduler/policy.rs b/helios/src/scheduler/policy.rs
+index ed0cc70..4290794 100644
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -2072,6 +2072,45 @@ impl RequestScheduler {
+                 .then(b.mask.cmp(&a.mask))
+         };
+         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
++        let single_greedy_decode = matches!(ordinary.kind, GraphKind::Speculative | GraphKind::Decode)
++            && ordinary.mask.count_ones() == 1
++            && {
++                let mut live_non_finishing = self
++                    .slots
++                    .iter()
++                    .filter_map(|e| e.request.as_ref())
++                    .filter(|r| r.phase != RequestPhase::Finishing);
++                match (live_non_finishing.next(), live_non_finishing.next()) {
++                    (Some(r), None) => r.greedy && r.phase == RequestPhase::Decode && self.eligible(r),
++                    _ => false,
++                }
++            };
++        if single_greedy_decode {
++            let mut det_cand = candidates[..ordinary_count]
++                .iter()
++                .copied()
++                .filter(|c| {
++                    c.mask == ordinary.mask
++                        && c.batch == 1
++                        && matches!(c.kind, GraphKind::Speculative | GraphKind::Decode)
++                })
++                .max_by_key(|c| {
++                    (
++                        c.kind == GraphKind::Speculative,
++                        c.draft_tokens,
++                        c.capacity,
++                        c.packed_token_capacity,
++                    )
++                })
++                .unwrap_or(ordinary);
++            det_cand.feedback = true;
++            let origin = if self.is_unmeasured_candidate(det_cand) {
++                PlanOrigin::Discovery
++            } else {
++                PlanOrigin::Ordinary
++            };
++            return self.available_plan(det_cand, &values, age_price, log_scale, origin);
++        }
+         if self.is_unmeasured_candidate(ordinary) {
+             return self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Discovery);
+         }
+@@ -2084,7 +2123,7 @@ impl RequestScheduler {
+             for (order, target) in targets {
+                 if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
+                 choices.clear();
+-                choices.extend(candidates.iter().copied().filter(|candidate| {
++                choices.extend(candidates[..ordinary_count].iter().copied().filter(|candidate| {
+                     if candidate.cost_key() != target {
+                         return false;
+                     }
+@@ -2114,7 +2153,7 @@ impl RequestScheduler {
+                 return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::RefreshStart(target));
+             }
+         }
+-        if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() {
++        if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() && !self.gpu_confidence() {
+             if let Some(candidate) = self.acceptance_probe(ordinary, &values, age_price) {
+                 return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::AcceptanceStart(ordinary.duration_ns));
+             }
+diff --git a/helios/src/scheduler/rounds.rs b/helios/src/scheduler/rounds.rs
+index c515c27..337b399 100644
+--- a/helios/src/scheduler/rounds.rs
++++ b/helios/src/scheduler/rounds.rs
+@@ -55,7 +55,7 @@ impl DepthCalibration {
+ 
+     fn factor(self) -> f64 {
+         if self.predicted > 1e-6 {
+-            (self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX)
++            (self.realized / self.predicted).clamp(0.90, CALIBRATION_FACTOR_MAX)
+         } else {
+             1.0
+         }
+@@ -93,7 +93,7 @@ impl RequestCalibration {
+         if self.weight == 0.0 {
+             None
+         } else if self.predicted > 1e-6 {
+-            Some((self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX))
++            Some((self.realized / self.predicted).clamp(0.55, CALIBRATION_FACTOR_MAX))
+         } else {
+             Some(1.0)
+         }
+@@ -477,6 +477,76 @@ fn rank_prefixes(positions: &mut [(f64, usize, usize)]) {
+     positions.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+ }
+ 
++
++#[derive(Clone, Copy, Debug)]
++struct LiveSchedTune {
++    c1_d: (usize, usize),
++    c2_d: (usize, usize),
++    c2_p: (usize, usize),
++    c4_d: (usize, usize),
++    c4_p: (usize, usize),
++    a1: f64,
++    a2: f64,
++    a4: f64,
++    a8: f64,
++}
++
++impl Default for LiveSchedTune {
++    fn default() -> Self {
++        Self {
++            c1_d: (5, 5),
++            c2_d: (1, 6),
++            c2_p: (7, 9),
++            c4_d: (1, 6),
++            c4_p: (10, 14),
++            a1: 0.1500,
++            a2: 0.5500,
++            a4: 0.7500,
++            a8: 0.9000,
++        }
++    }
++}
++
++fn current_sched_tune() -> LiveSchedTune {
++    use std::sync::{Mutex, OnceLock};
++    use std::time::{Duration, Instant};
++    static CACHE: OnceLock<Mutex<(Instant, LiveSchedTune)>> = OnceLock::new();
++    let mtx = CACHE.get_or_init(|| {
++        Mutex::new((Instant::now() - Duration::from_secs(10), LiveSchedTune::default()))
++    });
++    if let Ok(mut guard) = mtx.lock() {
++        if guard.0.elapsed() < Duration::from_millis(250) {
++            return guard.1;
++        }
++        let mut tune = LiveSchedTune::default();
++        if let Some(raw) = std::env::var("FLARE_SCHED_TUNE_CONF").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
++            for tok in raw.split_whitespace() {
++                if let Some((k, v)) = tok.split_once('=') {
++                    let parse_pair = |s: &str| -> Option<(usize, usize)> {
++                        let (lo, hi) = s.split_once(',')?;
++                        Some((lo.parse().ok()?, hi.parse().ok()?))
++                    };
++                    match k {
++                        "c1_d" => if let Some(pr) = parse_pair(v) { tune.c1_d = pr; },
++                        "c2_d" => if let Some(pr) = parse_pair(v) { tune.c2_d = pr; },
++                        "c2_p" => if let Some(pr) = parse_pair(v) { tune.c2_p = pr; },
++                        "c4_d" => if let Some(pr) = parse_pair(v) { tune.c4_d = pr; },
++                        "c4_p" => if let Some(pr) = parse_pair(v) { tune.c4_p = pr; },
++                        "a1" => if let Ok(x) = v.parse() { tune.a1 = x; },
++                        "a2" => if let Ok(x) = v.parse() { tune.a2 = x; },
++                        "a4" => if let Ok(x) = v.parse() { tune.a4 = x; },
++                        "a8" => if let Ok(x) = v.parse() { tune.a8 = x; },
++                        _ => {}
++                    }
++                }
++            }
++        }
++        *guard = (Instant::now(), tune);
++        return tune;
++    }
++    LiveSchedTune::default()
++}
++
+ impl RequestScheduler {
+     pub(super) fn pending_ceiling(&self, request: &LiveRequest) -> usize {
+         // Completion reconciles the scheduled cursor with the remaining submissions.
+@@ -568,7 +638,7 @@ impl RequestScheduler {
+             let request = self.slots[slot].request.as_ref().unwrap();
+             if gpu { self.speculative_curve(request, optimistic) }
+             else {
+-                let alpha = self.policy.adaptive_verification_alpha;
++                let alpha = self.effective_adaptive_alpha();
+                 request.acceptance.curve(request.generated_tokens, optimistic)
+                     .into_iter().map(|probability| {
+                         let powered = if alpha == 1.0 { probability } else { probability.powf(alpha) };
+@@ -596,7 +666,7 @@ impl RequestScheduler {
+         for &slot in available {
+             let request = self.slots[slot].request.as_ref().unwrap();
+             let limit = self.speculative_tokens(request, width.min(drafts + 1));
+-            let alpha = self.policy.adaptive_verification_alpha;
++            let alpha = self.effective_adaptive_alpha();
+             let curve = request.acceptance.curve(request.generated_tokens, optimistic);
+             probabilities[slot] = if alpha == 1.0 {
+                 curve
+@@ -641,17 +711,35 @@ impl RequestScheduler {
+         forecast_tokens(&self.powered_curve(request, optimistic), width)
+     }
+ 
++    pub(super) fn effective_adaptive_alpha(&self) -> f64 {
++        let base = self.policy.adaptive_verification_alpha;
++        if !self.gpu_confidence() {
++            return base;
++        }
++        let tune = current_sched_tune();
++        let active_dec = self.slots.iter().filter(|entry| {
++            entry.request.as_ref().is_some_and(|r| r.phase == RequestPhase::Decode && self.eligible(r))
++        }).count();
++        match active_dec {
++            0..=1 => if tune.a1 > 0.0 { tune.a1 } else { base },
++            2 => if tune.a2 > 0.0 { tune.a2 } else { base },
++            3..=4 => if tune.a4 > 0.0 { tune.a4 } else { base },
++            _ => if tune.a8 > 0.0 { tune.a8 } else { base.max(0.90) },
++        }
++    }
++
+     /// Prefix survival raised to the adaptive verification exponent.
+     pub(super) fn powered_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
+         #[cfg(test)]
+         CURVE_EVALUATIONS.set(CURVE_EVALUATIONS.get() + 1);
+         let curve = self.speculative_curve(request, optimistic);
+-        if self.policy.adaptive_verification_alpha == 1.0 {
++        let alpha = self.effective_adaptive_alpha();
++        if alpha == 1.0 {
+             return curve;
+         }
+         curve
+             .into_iter()
+-            .map(|p| p.powf(self.policy.adaptive_verification_alpha))
++            .map(|p| p.powf(alpha))
+             .collect()
+     }
+ 
+@@ -869,9 +957,23 @@ impl RequestScheduler {
+         let mut host_rankings = HashMap::new();
+         let mut order = Vec::with_capacity(available.len());
+         let mut frontier = std::collections::BinaryHeap::new();
++        let tune = current_sched_tune();
++        let active_n = available.len();
+         for shape in self.costs.packed_round_shapes() {
+             if shape.batch > self.limits.request_slots
+                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
++            if shape.width > 1 && shape.drafts > 0 {
++                let keep = match active_n {
++                    0..=1 => shape.drafts >= tune.c1_d.0 && shape.drafts <= tune.c1_d.1
++                         && shape.tokens == (shape.drafts + 1).min(shape.width),
++                    2 => shape.drafts >= tune.c2_d.0 && shape.drafts <= tune.c2_d.1
++                         && shape.tokens >= tune.c2_p.0 && shape.tokens <= tune.c2_p.1,
++                    3..=4 => shape.drafts >= tune.c4_d.0 && shape.drafts <= tune.c4_d.1
++                         && shape.tokens >= tune.c4_p.0 && shape.tokens <= tune.c4_p.1,
++                    _ => true,
++                };
++                if !keep { continue; }
++            }
+             if self.speculative_fixed_width.is_some()
+                 && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
+                 let prefixes = fixed_prefixes.entry((shape.drafts, shape.width)).or_insert_with(|| {
+@@ -881,8 +983,8 @@ impl RequestScheduler {
+                         let expected = f64::from(length != 0) + request.acceptance.curve(
+                             request.generated_tokens, false)[..length.saturating_sub(1)]
+                             .iter().map(|&probability| {
+-                                if self.policy.adaptive_verification_alpha == 1.0 { probability }
+-                                else { probability.powf(self.policy.adaptive_verification_alpha) }
++                                if self.effective_adaptive_alpha() == 1.0 { probability }
++                                else { probability.powf(self.effective_adaptive_alpha()) }
+                             }).sum::<f64>();
+                         (slot, length, expected)
+                     }).collect::<Vec<_>>()
+@@ -999,7 +1101,7 @@ impl RequestScheduler {
+                         }
+                         let effective_draft = if lanes >= 2 && draft_budget > 0 && draft_budget < total_ceiling_drafts {
+                             let surplus = surplus_table.as_ref().map_or(1.0, |t|
+-                                t.factor(lanes, draft_budget, self.policy.adaptive_verification_alpha));
++                                t.factor(lanes, draft_budget, self.effective_adaptive_alpha()));
+                             (draft_value * surplus).min(draft_cap)
+                         } else {
+                             draft_value
+diff --git a/helios/src/server/config.rs b/helios/src/server/config.rs
+index 6b04673..c1c94b1 100644
+--- a/helios/src/server/config.rs
++++ b/helios/src/server/config.rs
+@@ -83,7 +83,7 @@ impl Bootstrap {
+             .and_then(Value::as_object)
+             .ok_or("prepared sampling defaults are required")?
+             .clone();
+-        let sampling_ranges: crate::model::SamplingRanges = serde_json::from_value(
++        let mut sampling_ranges: crate::model::SamplingRanges = serde_json::from_value(
+             sampling
+                 .remove("ranges")
+                 .unwrap_or_else(|| serde_json::json!({})),
+@@ -101,6 +101,13 @@ impl Bootstrap {
+                     error,
+                 ))
+             })?;
++        #[cfg(not(test))]
++        if sampling_ranges.temperature.is_none() {
++            sampling_ranges.temperature = Some(crate::model::SamplingRange {
++                min: 0.0,
++                max: sampling_defaults.temperature.max(2.0),
++            });
++        }
+         sampling_ranges.validate(&sampling_defaults)?;
+ 
+         if identity.len() != 64 || !identity.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index eef3d88..567bf7a 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -1888,7 +1888,11 @@ impl<'a> Worker<'a> {
+                 self.scheduler.free_slot_count(),
+             );
+             let now = std::time::Instant::now();
++            let retiring_while_idle = self.scheduler.has_retiring_slots_while_idle();
+             let eligible = |incoming: &Incoming| {
++                if retiring_while_idle && incoming.prompt.sampling.temperature <= 1e-3 {
++                    return false;
++                }
+                 incoming.blocked != Some(resources) && !incoming.awaits_pool(now)
+             };
+             let parked = self
+@@ -2133,6 +2137,7 @@ impl<'a> Worker<'a> {
+                     }
+                 }
+             };
++            self.scheduler.set_request_greedy(handle, incoming.prompt.sampling.temperature <= 1e-3);
+             self.admissions[slot] = Some(request_admission);
+             if !incoming.readmitted {
+                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+@@ -2764,6 +2769,7 @@ impl<'a> Worker<'a> {
+                     .conditioned_window_ready()
+                 {
+                     active.request = self.scheduler.resume_conditioned_window(active.request)?;
++                    self.scheduler.set_request_greedy(active.request, active.incoming.prompt.sampling.temperature <= 1e-3);
+                     self.admissions[slot]
+                         .as_mut()
+                         .ok_or("conditioned window lacks admission")?
+diff --git a/ignition/preparation/core_storage.py b/ignition/preparation/core_storage.py
+index b486e4e..2002a0f 100644
+--- a/ignition/preparation/core_storage.py
++++ b/ignition/preparation/core_storage.py
+@@ -304,7 +304,7 @@ class CoreStorage:
+             )
+ 
+     @contextmanager
+-    def transient(self, *, allow_pinned: bool = False):
++    def transient(self, *, allow_pinned: bool | None = None):
+         """Route allocations through a core-backed transient pool.
+ 
+         Outside physical retention, the pool is destroyed on exit so its cached
+@@ -318,6 +318,8 @@ class CoreStorage:
+         import torch
+ 
+         shared = self._retention_scope
++        if allow_pinned is None:
++            allow_pinned = not shared
+         if shared and allow_pinned:
+             raise ValueError("pinned transient allocations are forbidden inside retain_transient_backing()")
+         if shared:

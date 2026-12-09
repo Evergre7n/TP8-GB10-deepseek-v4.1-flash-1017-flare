@@ -1,0 +1,13 @@
+[Unit]
+Description=GB10 UMA Memory Hard-Floor Sentinel (1024 MiB) & CPU Deep-Idle Disabler
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/uma_sentinel_keeper.sh
+Restart=always
+RestartSec=3
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target
