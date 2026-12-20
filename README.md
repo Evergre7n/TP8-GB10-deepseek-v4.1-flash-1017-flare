@@ -274,4 +274,4 @@ done
 
 - 推理运行时与配方生态基于 [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference)、[local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes) 与 [local-inference-lab/flashinfer](https://github.com/local-inference-lab/flashinfer)。
 - 基础模型权重来自 `MoonMath-ai/DeepSeek-V4.1-Flash-1017-uncensored`；对照列中的社区 TP4 参考数据引自 `JMNI-Labs/DeepSeek-V4.1-Flash-1017-WARMIND-FLARE-GB10` 公开模型卡。
-- 本仓库内的补丁、部署自动化脚本与评测套件遵循 [MIT License](./LICENSE) 开源。
+- 本仓库原创的部署脚本、服务单元、评测工具、文档及补丁中的原创改动采用 [Banthropic 1.0](LICENSE.zh-CN.txt)。补丁内的上游代码仍适用原许可，详见 [NOTICE.md](NOTICE.md)。

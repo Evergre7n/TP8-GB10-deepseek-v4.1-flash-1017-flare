@@ -77,4 +77,4 @@ See [README.md](./README.md) for deep-dive architectural explanations of all 7 k
 
 ## License
 
-MIT License. See [LICENSE](./LICENSE).
+The original deployment scripts, service units, benchmarks, documentation and original patch changes use [Banthropic 1.0](LICENSE). Upstream code in patch files retains its own terms. See [NOTICE.md](NOTICE.md).
